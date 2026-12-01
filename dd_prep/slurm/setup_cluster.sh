@@ -3,7 +3,7 @@
 # setup_cluster.sh — Interactive one-time setup wizard for dd_prep
 #
 # Usage:
-#   bash slurm/setup_cluster.sh
+#   bash dd_prep/slurm/setup_cluster.sh
 #
 # Press Ctrl+C at any time to cancel cleanly.
 # =============================================================================
@@ -50,7 +50,7 @@ spinner() {
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 echo ""
 echo -e "${BOLD}============================================================${RESET}"
@@ -409,7 +409,7 @@ fi
 info "Updating SLURM scripts..."
 # Skip this script. Bash reads a script incrementally by byte offset, so
 # rewriting it while it is still executing can shift those offsets and make
-# bash resume mid-token -- producing a syntax error on a line that is
+# bash resume mid-token, producing a syntax error on a line that is
 # perfectly valid, somewhere after this loop. setup_cluster.sh has no
 # #SBATCH --account line to update anyway.
 SELF_NAME="$(basename "${BASH_SOURCE[0]}")"
@@ -507,7 +507,7 @@ filter:
   # only) set all the others to null.
 
   # RDKit worker processes — the filter throughput lever.
-  # Match --cpus-per-task in slurm/01_filter_split.sh.
+  # Match --cpus-per-task in dd_prep/slurm/01_filter_split.sh.
   n_workers: 32
 
 split:
@@ -562,6 +562,6 @@ echo "  Venv      : $VENV_DIR"
 echo "  Outputs   : $WORK_DIR"
 [ -n "$OE_LIC" ] && echo "  OE Lic    : $OE_LIC"
 echo ""
-echo -e "  Run the pipeline:     ${BOLD}bash slurm/submit_pipeline.sh${RESET}"
-echo -e "  Check progress:       ${BOLD}bash slurm/status.sh${RESET}"
+echo -e "  Run the pipeline:     ${BOLD}bash dd_prep/slurm/submit_pipeline.sh${RESET}"
+echo -e "  Check progress:       ${BOLD}bash dd_prep/slurm/status.sh${RESET}"
 echo ""

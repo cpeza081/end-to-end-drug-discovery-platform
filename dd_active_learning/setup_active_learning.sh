@@ -374,8 +374,8 @@ read -ra MODULE_ARR <<< "$DOCK_MODS"
 # Digital Research Alliance of Canada)) build a Python virtualenv from
 # dd_requirements.txt.  Either way the environment is CREATED here.
 # ENV_ACTIVATE is the command the generated job scripts use to enter it.
-ENV_YML="$SCRIPT_DIR/dd_environment.yml"
-REQ_TXT="$SCRIPT_DIR/dd_requirements.txt"
+ENV_YML="$SCRIPT_DIR/env/dd_environment.yml"
+REQ_TXT="$SCRIPT_DIR/env/dd_requirements.txt"
 REQUIRED_IMPORTS="import tensorflow, rdkit, meeko, sklearn, pandas, numpy"
 ENV_ACTIVATE=""
 CONDA_ENV=""

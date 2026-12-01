@@ -1,4 +1,4 @@
-# dd_final_docking_wizard
+# Stage VIII: Final-docking wizard
 
 Interactive setup wizard for Stage VIII (final phase) of a completed Deep
 Docking campaign. It is a wrapper around `dd_final_docking.py` (the

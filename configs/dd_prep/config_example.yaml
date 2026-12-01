@@ -3,7 +3,7 @@
 # Example configuration file
 #
 # Usage:
-#   dd-prep --config config_example.yaml
+#   dd-prep --config configs/dd_prep/config_example.yaml
 #
 # Every section is optional.  Omitted sections use the defaults shown here.
 # Only set what you want to change.

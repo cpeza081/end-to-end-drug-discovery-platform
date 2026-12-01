@@ -26,6 +26,7 @@ Output (to ctx):    "chunk_files"       — list of Path objects
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from tqdm import tqdm
@@ -108,7 +109,16 @@ class SplitStep(PipelineStep):
         out_dir = self._mkdir(ctx.work_dir / "smiles")
 
         # ── Resume check ──────────────────────────────────────────────────────
-        existing = sorted(out_dir.glob("smiles_all_*.smi"))
+        # NOTE the regex. "smiles_all_*.smi" also matches the files later
+        # stages write into this same directory -- smiles_all_001_isom.smi
+        # (flipper) and smiles_all_001_states.smi (tautomers). Globbing alone
+        # would hand those back as chunk files on a resumed run, and flipper
+        # would then enumerate its own output into _isom_isom.smi.
+        # A chunk is smiles_all_<digits>.smi and nothing else.
+        existing = sorted(
+            p for p in out_dir.glob("smiles_all_*.smi")
+            if re.fullmatch(r"smiles_all_\d+\.smi", p.name)
+        )
         if existing:
             self.logger.info(
                 "Resuming — found %d existing chunk files in %s.", len(existing), out_dir
@@ -135,7 +145,9 @@ class SplitStep(PipelineStep):
 
         # Open the source file and iterate through it line by line. tqdm provides a progress bar
         # that updates with each line, showing how many lines have been processed.
-        with open(source) as src:
+        # errors="replace": the filtered library is written by us and should
+        # be clean, but split may also be pointed at a raw input file.
+        with open(source, errors="replace") as src:
             for line_no, line in enumerate(
                 tqdm(src, desc="Splitting", unit=" lines") #tqdm takes as an input an iterable (src file here). Wraps and yields the same lines, keeping track of how many have been yielded so far.
             ): # The enumerate object provides a line number for identifying header and logging.

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -117,6 +118,20 @@ class FilterStep(PipelineStep):
         # output is overwritten. Without this check, re-running after editing
         # thresholds would reuse the old file and report stale counts.
         resume: bool = ctx.get("resume", True)
+
+        # Guard against debris from runs that predate the atomic-write change
+        # above (or a file truncated by something outside this step). Nothing
+        # legitimate produces a header-only output, so adopting it would mean
+        # reporting a successful filter that kept zero molecules.
+        if resume and out_file.is_file():
+            if sum(1 for _ in out_file.open()) - 1 <= 0:
+                self.logger.warning(
+                    "Existing %s contains no molecules -- ignoring it and "
+                    "re-filtering. It was left behind by an interrupted run.",
+                    out_file.name,
+                )
+                out_file.unlink()
+
         if resume and out_file.is_file():
             self.logger.info(
                 "Resuming -- filtered file already exists: %s", out_file
@@ -169,11 +184,22 @@ class FilterStep(PipelineStep):
             # preserves input order so output is deterministic.
             mapper = lambda fn, it: pool.imap(fn, it)
 
+        # Write to a temporary file, then rename it into place only after
+        # every input has been consumed. os.replace is atomic within a
+        # filesystem, so library_filtered.smi either does not exist or is
+        # complete -- it can never be a partial file from a crashed run.
+        #
+        # This matters because the resume check treats that file's presence as
+        # "already done". A run that died partway used to leave a truncated
+        # output (in the worst case only the header), which the next run would
+        # silently adopt and report as a finished filter.
+        tmp_file = out_file.with_name(out_file.name + ".partial")
+
         try:
             # A single output stream, opened once. Every input file appends to
             # it, and the header is written once regardless of how many
             # inputs there are or whether they carry headers themselves.
-            with open(out_file, "w") as out_fh:
+            with open(tmp_file, "w") as out_fh:
                 out_fh.write("smiles idnumber\n")
 
                 for file_no, in_path in enumerate(input_files, start=1):
@@ -195,6 +221,15 @@ class FilterStep(PipelineStep):
                         sep=sep,
                         engine="python",
                         skipinitialspace=True,
+                        # A single undecodable byte anywhere in the library
+                        # would otherwise raise UnicodeDecodeError and abort
+                        # the whole run -- potentially hours in, after most
+                        # files were already processed. Vendor exports do
+                        # contain stray bytes. Replacing them corrupts at
+                        # most the affected SMILES, which then fails to parse
+                        # and is counted as invalid, rather than killing the
+                        # job.
+                        encoding_errors="replace",
                         chunksize=self.STREAM_CHUNK_SIZE,
                         usecols=[smiles_col, id_col],  # skip extra columns at read time
                     )
@@ -250,6 +285,9 @@ class FilterStep(PipelineStep):
             if pool is not None:
                 pool.close()
                 pool.join()
+
+        # Every input consumed without an exception: publish the result.
+        os.replace(tmp_file, out_file)
 
         if n_invalid:
             self.logger.warning(
@@ -347,7 +385,9 @@ class FilterStep(PipelineStep):
         be adjacent.
         """
  
-        with open(path) as fh:
+        # errors="replace" for the same reason as the read below: a stray
+        # byte in the first two lines must not abort the run.
+        with open(path, errors="replace") as fh:
             first_line = fh.readline().strip()
             second_line = fh.readline().strip()  # one data row for fallback
  
@@ -367,9 +407,19 @@ class FilterStep(PipelineStep):
             sep = "\t"  # safe fallback -- better than a regex
  
         # Ask pandas for the column names
+        # Probe with EXACTLY the same call shape as the real read (chunksize,
+        # not nrows=0). pandas can infer a different header between those two
+        # forms -- e.g. when data rows carry more fields than the header names,
+        # the chunked read consumes leading columns as an index and the column
+        # labels shift, while a header-only read sees no data rows and cannot.
+        # Probing differently from how we read is what produced
+        # "Usecols do not match columns" for names this function had just
+        # confirmed were present.
         header_cols = list(
-            pd.read_csv(path, sep=sep, engine="python",
-                        skipinitialspace=True, nrows=0).columns
+            next(iter(pd.read_csv(path, sep=sep, engine="python",
+                                  skipinitialspace=True,
+                                  encoding_errors="replace",
+                                  chunksize=1))).columns
         )
         if len(header_cols) < 2:
             raise ValueError(
