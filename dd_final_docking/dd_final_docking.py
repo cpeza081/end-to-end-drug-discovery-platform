@@ -302,7 +302,7 @@ def _prepare_openeye_dir(args):
         raise SystemExit(
             "ERROR: oeomega not found on PATH. Make sure the "
             "OpenEye bin directory is on PATH and OE_LICENSE is exported "
-            "the same way slurm/05_omega.sh does it before running this "
+            "the same way dd_prep/slurm/05_omega.sh does it before running this "
             "stage.")
 
     smile_dir = Path(args.final_dir) / "smile"
