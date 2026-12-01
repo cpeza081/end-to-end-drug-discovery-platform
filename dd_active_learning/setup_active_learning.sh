@@ -84,6 +84,20 @@ yes_no() {   # yes_no "question" "Y"|"N"  -> returns 0 for yes
     [[ "$ans" =~ ^[Yy]$ ]]
 }
 
+# Install a startup shim into the python env that restores the
+# numpy aliases (np.bool, np.int, ...) removed in numpy>=1.24, so the unmodified
+# DD_protocol code keeps working on the modern numpy that TF 2.15 requires.
+# We use a .pth file: a .pth "import ..." line runs at
+# every interpreter startup.
+_install_numpy_shim() {
+    local sp
+    sp=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])" 2>/dev/null) || return 0
+    [ -z "$sp" ] && return 0
+    printf '%s\n' "import numpy as _np, builtins as _b; ('bool' in _np.__dict__) or setattr(_np,'bool',_np.bool_); ('int' in _np.__dict__) or setattr(_np,'int',_b.int); ('float' in _np.__dict__) or setattr(_np,'float',_np.float64); ('object' in _np.__dict__) or setattr(_np,'object',_b.object); ('str' in _np.__dict__) or setattr(_np,'str',_b.str); ('complex' in _np.__dict__) or setattr(_np,'complex',_np.complex128)" \
+        > "$sp/dd_numpy_compat.pth"
+    success "Installed numpy-compat shim (restores np.bool for the DD scripts)."
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo ""
@@ -121,6 +135,34 @@ else
     SLURM_ACCOUNT="${ACCOUNT_LIST[$REPLY_VAL]:-CHANGE_ME}"
 fi
 success "Using account: $SLURM_ACCOUNT"
+
+# =============================================================================
+# Step 1b: GPU model (required on newer Alliance clusters)
+# =============================================================================
+info "Detecting the GPU model available on this cluster..."
+GPU_TYPE=""
+if command -v sinfo &>/dev/null; then
+    # gres strings look like "gpu:h100:4" or "gpu:a100:4(S:0-1)". Pull the model
+    # (the token between the two colons), drop count-only forms, pick the most
+    # common one across partitions.
+    GPU_TYPE=$(sinfo -h -o '%G' 2>/dev/null \
+        | tr ',' '\n' \
+        | grep -oE 'gpu:[A-Za-z][A-Za-z0-9_.]*:' \
+        | sed -E 's/^gpu:(.*):$/\1/' \
+        | sort | uniq -c | sort -rn | awk 'NR==1{print $2}')
+fi
+if [ -n "$GPU_TYPE" ]; then
+    prompt_default "GPU model to request (blank = untyped)" "$GPU_TYPE"
+else
+    note "Could not auto-detect a GPU model. Common Alliance value: h100 (Nibi/Fir/Rorqual). Leave blank if your cluster accepts an untyped GPU request (Fir does not)."
+    prompt_default "GPU model to request (blank = untyped)" ""
+fi
+GPU_TYPE="$REPLY_VAL"
+if [ -n "$GPU_TYPE" ]; then
+    success "Requesting GPUs as: gpu:$GPU_TYPE:<n>"
+else
+    success "Requesting untyped GPUs: gpu:<n>"
+fi
 
 # =============================================================================
 # Step 2: Prepared library (link a finished dd_prep run)
@@ -270,8 +312,21 @@ fi
 # --- Engine-specific defaults ---
 if [ "$DOCK_PROGRAM" = "GNINA" ]; then
     GNINA_CNN="rescore"; EXHAUST="8"
+
+    # Docking runs as a SLURM job array: the prepared ligands are split into
+    # shards of this size and one array task docks each shard. This is the main
+    # lever on Phase 3 wall-clock. Smaller shards = more, shorter tasks that
+    # backfill more easily; total GPU-hours are unchanged.
+    echo ""
+    echo "  Docking is parallelised as a job array, one task per shard of"
+    echo "  molecules. Pick a shard size that finishes comfortably inside the"
+    echo "  per-task walltime -- a task that overruns is killed and redone."
+    prompt_default "Molecules per docking job" "10000"; MOLS_PER_DOCK="$REPLY_VAL"
 else
     AUTODOCK_BIN="autodock_gpu_128wi"; AUTODOCK_NRUN="10"
+    # Not used by the AutoDock path (which is not sharded), but the key must
+    # exist so the config schema is uniform across engines.
+    MOLS_PER_DOCK="10000"
 fi
 
 # =============================================================================
@@ -296,11 +351,14 @@ if type module &>/dev/null; then
     FULL=$(printf '%s\n' "$SPIDER" | grep -oE "${ENGINE_MOD}/[0-9][^ :]*" | head -1)
     # the line right after "You will need to load ..." lists the prerequisites
     PREREQ=$(printf '%s\n' "$SPIDER" | grep -A1 "You will need to load" | tail -1 | xargs)
-    if [ -n "$FULL" ]; then
+    # Only trust the resolved chain if we got both the versioned name and its
+    # prerequisites, otherwise keep the hardcoded fallback (which always has the
+    # prereqs).
+    if [ -n "$FULL" ] && [ -n "$PREREQ" ]; then
         DOCK_MODS=$(echo "$PREREQ $FULL" | xargs)
         success "Resolved '$ENGINE_MOD' module chain automatically."
     else
-        warn "Could not query '$ENGINE_MOD' via module spider; using known defaults."
+        warn "Could not fully resolve '$ENGINE_MOD' prerequisites. Using known defaults."
     fi
 fi
 info "Docking modules: $DOCK_MODS"
@@ -311,13 +369,13 @@ read -ra MODULE_ARR <<< "$DOCK_MODS"
 # =============================================================================
 # Step 7: Software environment - the wizard BUILDS it (conda OR a pip venv)
 # =============================================================================
-# Prefer conda/mamba (from dd_environment.yml).  If neither is on PATH - common
+# Prefer conda/mamba (from dd_environment.yml).  If neither is on PATH (common
 # on clusters that use `module load python` + pip instead of conda (e.g. the
-# Digital Research Alliance of Canada) - build a Python virtualenv from
+# Digital Research Alliance of Canada)) build a Python virtualenv from
 # dd_requirements.txt.  Either way the environment is CREATED here.
 # ENV_ACTIVATE is the command the generated job scripts use to enter it.
-ENV_YML="$SCRIPT_DIR/dd_environment.yml"
-REQ_TXT="$SCRIPT_DIR/dd_requirements.txt"
+ENV_YML="$SCRIPT_DIR/env/dd_environment.yml"
+REQ_TXT="$SCRIPT_DIR/env/dd_requirements.txt"
 REQUIRED_IMPORTS="import tensorflow, rdkit, meeko, sklearn, pandas, numpy"
 ENV_ACTIVATE=""
 CONDA_ENV=""
@@ -351,14 +409,40 @@ if [ -n "$PKG_MGR" ] && [ -f "$ENV_YML" ]; then
 else
     # -------------------- python virtualenv path --------------------
     [ -z "$PKG_MGR" ] && info "No conda/mamba found - building a Python virtualenv with pip."
-    # Load a python module (the venv symlinks to it and jobs must load the SAME
-    # one before activating). Record it so it goes into env.modules automatically.
-    PY_MODULE=""
+    # Load the python module the venv symlinks to. For RDKit, Meeko needs rdkit.Chem.rdDetermineBonds,
+    # which some Alliance rdkit builds omit, so probe the module versions
+    # (newest first) for one that provides it. If found we use that
+    # module, otherwise RDKit is installed from PyPI below.
+    PY_MODULE=""; RDKIT_MODULE=""
     if type module &>/dev/null; then
-        info "Loading a Python module..."
+        info "Loading base modules + selecting a python module..."
+        # Load the resolved StdEnv/gcc/cuda(+engine) base from Step 6 so the
+        # rdkit probe sees the same toolchain the campaign will run under.
+        module load $DOCK_MODS 2>/dev/null || true
         module load python/3.11 2>/dev/null || module load python/3.10 2>/dev/null \
             || module load python 2>/dev/null || true
         PY_MODULE=$(module -t list 2>&1 | grep -iE '^python/' | head -1)
+
+        # Meeko imports rdkit.Chem.rdDetermineBonds, which older Alliance rdkit
+        # builds (e.g. 2023.09.3) do not ship. Enumerate the available rdkit
+        # modules NEWEST-FIRST and pick the first that provides it.
+        # Each candidate is tested in its own login subshell.
+        info "Probing rdkit modules for rdDetermineBonds (Meeko needs it)..."
+        RDKIT_VERSIONS=$(module spider rdkit 2>&1 \
+            | grep -oE 'rdkit/[0-9][^ :]*' | sort -u -rV)
+        for rv in $RDKIT_VERSIONS; do
+            if bash -lc "module load $DOCK_MODS $PY_MODULE $rv >/dev/null 2>&1 && \
+                         python -c 'from rdkit.Chem import rdDetermineBonds' >/dev/null 2>&1"; then
+                RDKIT_MODULE="$rv"
+                break
+            fi
+        done
+        if [ -n "$RDKIT_MODULE" ]; then
+            module load "$RDKIT_MODULE" 2>/dev/null || true
+            success "RDKit module with rdDetermineBonds: $RDKIT_MODULE"
+        else
+            warn "No rdkit module provides rdDetermineBonds. RDKit will be installed from PyPI."
+        fi
     fi
     PYTHON=$(command -v python3 || command -v python || true)
     if [ -z "$PYTHON" ]; then
@@ -369,6 +453,25 @@ else
         prompt_default "Path for the new Python virtual environment" "\$SCRATCH/dd_venv"
         VENV_RAW="$REPLY_VAL"; VENV_DIR=$(eval echo "$VENV_RAW")
         ENV_ACTIVATE="source \"$VENV_RAW/bin/activate\""
+
+        # If a venv already exists, offer to delete + rebuild it (confirmed, and
+        # only if the path really looks like a venv and isn't something dangerous).
+        if [ -f "$VENV_DIR/bin/activate" ]; then
+            warn "A virtual environment already exists at: $VENV_DIR"
+            if yes_no "Delete it and rebuild from scratch?" "N"; then
+                case "$VENV_DIR" in
+                    ""|"/"|"$HOME"|"${SCRATCH:-/scratch}")
+                        error "Refusing to delete '$VENV_DIR' (unsafe path). Skipping." ;;
+                    *)
+                        if [ -f "$VENV_DIR/pyvenv.cfg" ]; then
+                            info "Removing $VENV_DIR ..."; rm -rf -- "$VENV_DIR"
+                        else
+                            warn "$VENV_DIR has no pyvenv.cfg (not a venv?); NOT deleting."
+                        fi ;;
+                esac
+            fi
+        fi
+
         if [ ! -f "$VENV_DIR/bin/activate" ]; then
             info "Creating virtualenv at $VENV_DIR ..."
             "$PYTHON" -m venv "$VENV_DIR"
@@ -376,16 +479,33 @@ else
         if [ -f "$VENV_DIR/bin/activate" ]; then
             # shellcheck disable=SC1090
             source "$VENV_DIR/bin/activate"
-            if python -c "$REQUIRED_IMPORTS" 2>/dev/null; then
-                success "Virtualenv already has the required packages: $VENV_DIR"
-            else
-                info "Installing packages from dd_requirements.txt (~5-15 min)..."
-                pip install --upgrade pip >/dev/null 2>&1
+            if ! python -c "$REQUIRED_IMPORTS" 2>/dev/null; then
+                info "Installing core packages from dd_requirements.txt (~5-15 min)..."
+                pip install --upgrade pip >/dev/null 2>&1 || true
                 pip install -r "$REQ_TXT"
-                python -c "$REQUIRED_IMPORTS" 2>/dev/null \
-                    && success "Virtualenv created and verified: $VENV_DIR" \
-                    || warn "Some imports failed - check the pip log above."
+                # Meeko + gemmi from PyPI. RDKit is installed from PyPI only if no
+                # module version provided rdDetermineBonds above, otherwise RDKit
+                # stays the cluster module.
+                if ! python -c "import meeko" 2>/dev/null; then
+                    info "Installing Meeko (+gemmi) from PyPI..."
+                    PIP_CONFIG_FILE=/dev/null pip install --no-deps gemmi meeko \
+                        || warn "Meeko install failed - install it manually into the venv."
+                fi
+                # RDKit from PyPI only if no cluster module provided
+                # rdDetermineBonds above (otherwise RDKit stays the module).
+                if [ -z "${RDKIT_MODULE:-}" ] \
+                   && ! python -c "from rdkit.Chem import rdDetermineBonds" 2>/dev/null; then
+                    info "No suitable rdkit module found; installing RDKit from PyPI..."
+                    PIP_CONFIG_FILE=/dev/null pip install rdkit \
+                        || warn "RDKit install failed. Install it manually into the venv."
+                fi
             fi
+            # Restore numpy aliases (np.bool, ...) that the DD code needs but
+            # modern numpy removed. Runs at every python startup in this env.
+            _install_numpy_shim
+            python -c "$REQUIRED_IMPORTS" 2>/dev/null \
+                && success "Virtualenv ready and verified: $VENV_DIR" \
+                || warn "Some imports still fail. Check the log above."
             deactivate 2>/dev/null || true
         else
             error "Failed to create virtualenv at $VENV_DIR."
@@ -435,15 +555,23 @@ if [ -f "$CONFIG_FILE" ]; then
     fi
 fi
 
-# Finalize env.modules: the docking chain from Step 6, plus (for a venv) its
-# python module, which must load before the venv activates. Order preserved.
+# Finalize env.modules: the docking chain from Step 6, plus (for a venv) the
+# python module and, if one with rdDetermineBonds was found, the rdkit module,
+# which must load before the venv activates. If no rdkit module qualified,
+# RDKit came from PyPI and is not listed here. Order preserved: insert the extra
+# modules just before the engine module (the last one).
 FINAL_MODS=("${MODULE_ARR[@]}")
-if [ -n "${PY_MODULE:-}" ] && [[ "$ENV_ACTIVATE" == *bin/activate* ]]; then
-    n=${#MODULE_ARR[@]}
-    if [ "$n" -gt 0 ]; then
-        FINAL_MODS=("${MODULE_ARR[@]:0:n-1}" "$PY_MODULE" "${MODULE_ARR[@]:n-1}")
-    else
-        FINAL_MODS=("$PY_MODULE")
+if [[ "$ENV_ACTIVATE" == *bin/activate* ]]; then
+    EXTRA_MODS=()
+    [ -n "${PY_MODULE:-}" ]    && EXTRA_MODS+=("$PY_MODULE")
+    [ -n "${RDKIT_MODULE:-}" ] && EXTRA_MODS+=("$RDKIT_MODULE")
+    if [ "${#EXTRA_MODS[@]}" -gt 0 ]; then
+        n=${#MODULE_ARR[@]}
+        if [ "$n" -gt 0 ]; then
+            FINAL_MODS=("${MODULE_ARR[@]:0:n-1}" "${EXTRA_MODS[@]}" "${MODULE_ARR[@]:n-1}")
+        else
+            FINAL_MODS=("${EXTRA_MODS[@]}")
+        fi
     fi
 fi
 MODULES_YAML="[]"
@@ -476,6 +604,14 @@ docking:
   receptor_file: "$RECEPTOR_FILE"
   box_json: "$BOX_JSON"                 # produced by dd_receptor_prep.py
   score_keyword: "$SCORE_KEYWORD"
+
+  # Phase 3 splits the prepared ligands into shards of this size and docks one
+  # shard per SLURM array task. Main lever on Phase 3 wall-clock: smaller shards
+  # mean more, shorter tasks. Total GPU-hours are unchanged; concurrency is
+  # capped by scheduler.array_throttle. Size it so one shard finishes inside
+  # scheduler.walltime.phase3_docking -- an overrunning task is killed and redone.
+  molecules_per_docking_job: $MOLS_PER_DOCK
+
   site:
 $SITE_YAML
 $ENGINE_YAML
@@ -493,23 +629,52 @@ dd:
 scheduler:
   type: "SLURM"
   account: "$SLURM_ACCOUNT"
-  cpu_partition: "cpu"
-  gpu_partition: "gpu"
+  cpu_partition: ""
+  gpu_partition: ""
+  # GPU model. Required on newer Alliance clusters (Nibi/Fir/Rorqual -> h100). Leave blank where an untyped GPU
+  # request is accepted. Emits --gres=gpu:<gpu_type>:<n> when set.
+  gpu_type: "$GPU_TYPE"
 
+  # Nodes to keep jobs off (SLURM --exclude), e.g. GPUs flagged faulty by staff.
+  # Blank = exclude none. Example: "fc10101,fc10102" or "fc[10101-10105]".
+  exclude_nodes: ""
+
+  # Phases 4 (training) and 5 (inference) run as Slurm job arrays with one task per
+  # hyperparameter model (4b) and per fingerprint chunk (5b). array_throttle
+  # caps concurrent tasks (each uses one GPU).
+  array_throttle: 10
+
+  # Several of these are PER ARRAY TASK, not per phase:
+  #   phase3_docking   -> one shard of molecules_per_docking_job molecules
+  #   phase4_training  -> one model (DD: <= ~12h/model)
+  #   phase5_inference -> one fingerprint chunk
+  # phase1_sampling auto-scales up with the fingerprint-chunk count (a floor).
   walltime:
     phase1_sampling: "00:30:00"
     phase2_ligand_prep: "08:00:00"
-    phase3_docking: "24:00:00"
-    phase4_training: "20:00:00"
-    phase5_inference: "06:00:00"
+    phase3a_split: "01:00:00"
+    phase3_docking: "12:00:00"    # PER ARRAY TASK (one shard), not the whole phase
+    phase3c_merge: "01:00:00"
+    phase4a_labels: "01:00:00"
+    phase4_training: "12:00:00"
+    phase4c_eval: "02:00:00"
+    phase5a_predgen: "00:30:00"
+    phase5_inference: "02:00:00"
     final_extraction: "02:00:00"
 
+  # GPU note: on MIG clusters (H100 sliced into 3g.40gb/2g.20gb/1g.10gb) keep
+  # cpus proportional to the slice (approx. 6 per slice) or jobs wait long.
   resources:
-    phase1_sampling:  {nodes: 1, cpus: 60, mem: "32G", gpus: 0}
+    phase1_sampling:  {nodes: 1, cpus: 60, mem: "48G", gpus: 0}
     phase2_ligand_prep: {nodes: 3, cpus: 60, mem: "32G", gpus: 0}
-    phase3_docking:   {nodes: 1, cpus: 16, mem: "64G", gpus: 1}
-    phase4_training:  {nodes: 1, cpus: 8,  mem: "32G", gpus: 1}
-    phase5_inference: {nodes: 1, cpus: 8,  mem: "32G", gpus: 1}
+    phase3a_split:    {nodes: 1, cpus: 4,  mem: "16G", gpus: 0}
+    phase3_docking:   {nodes: 1, cpus: 6,  mem: "48G", gpus: 1}
+    phase3c_merge:    {nodes: 1, cpus: 4,  mem: "16G", gpus: 0}
+    phase4a_labels:   {nodes: 1, cpus: 8,  mem: "16G", gpus: 0}
+    phase4_training:  {nodes: 1, cpus: 6,  mem: "32G", gpus: 1}
+    phase4c_eval:     {nodes: 1, cpus: 8,  mem: "32G", gpus: 0}
+    phase5a_predgen:  {nodes: 1, cpus: 2,  mem: "8G",  gpus: 0}
+    phase5_inference: {nodes: 1, cpus: 6,  mem: "32G", gpus: 1}
     final_extraction: {nodes: 1, cpus: 60, mem: "32G", gpus: 0}
 
 env:

@@ -3,7 +3,7 @@
 # status.sh — Show the current state of the dd_prep pipeline
 #
 # Usage:
-#   bash slurm/status.sh [--config /path/to/config.yaml]
+#   bash dd_prep/slurm/status.sh [--config /path/to/config.yaml]
 #
 # Shows:
 #   • Which pipeline stages have completed
@@ -13,7 +13,7 @@
 # =============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'

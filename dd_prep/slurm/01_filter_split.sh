@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=dd_filter_split
-#SBATCH --time=24:00:00          # Filter is the throughput bottleneck. RDKit
+#SBATCH --time=1:00:00          # Filter is the throughput bottleneck. RDKit
                                  # parse + descriptors runs at a few thousand
                                  # mol/s PER CORE, so even parallelised across
                                  # 32 cores a ~1B molecule library is many hours.
@@ -32,6 +32,10 @@ VENV_DIR="${DD_PREP_VENV:?Set DD_PREP_VENV or run setup_cluster.sh}"
 module purge
 module load StdEnv/2023
 module load python/3.11
+# scipy-stack supplies pandas/numpy from CVMFS. On Alliance pip is
+# pointed at a local wheelhouse, and pandas is expected to
+# come from this module.
+module load scipy-stack
 module load gcc rdkit
 
 source "$VENV_DIR/bin/activate"

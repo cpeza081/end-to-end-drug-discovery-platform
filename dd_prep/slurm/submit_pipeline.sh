@@ -3,7 +3,7 @@
 # submit_pipeline.sh — Submit the full DD prep pipeline to SLURM
 #
 # Usage:
-#   bash slurm/submit_pipeline.sh [--config /path/to/config.yaml]
+#   bash dd_prep/slurm/submit_pipeline.sh [--config /path/to/config.yaml]
 #
 # If no --config is given, uses the config path saved by setup_cluster.sh.
 #
@@ -20,7 +20,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # ── Load saved environment from setup_cluster.sh ─────────────────────────────
 ENV_FILE="$PROJECT_DIR/.dd_prep_env"
@@ -28,7 +28,7 @@ if [ -f "$ENV_FILE" ]; then
     source "$ENV_FILE"
 else
     echo "ERROR: .dd_prep_env not found."
-    echo "Please run setup first:  bash slurm/setup_cluster.sh"
+    echo "Please run setup first:  bash dd_prep/slurm/setup_cluster.sh"
     exit 1
 fi
 
@@ -103,7 +103,7 @@ echo "split step finishes."
 echo ""
 echo "Monitor progress with:"
 echo "  squeue -u \$USER"
-echo "  bash slurm/status.sh"
+echo "  bash dd_prep/slurm/status.sh"
 echo ""
 echo "To cancel everything:"
 echo "  scancel -u \$USER"

@@ -21,7 +21,7 @@ set -euo pipefail
 CONFIG="${DD_PREP_CONFIG:?}"
 VENV_DIR="${DD_PREP_VENV:?}"
 # Use DD_PREP_PROJECT to find scripts — BASH_SOURCE[0] points to SLURM spool on compute nodes
-SCRIPT_DIR="$DD_PREP_PROJECT/slurm"
+SCRIPT_DIR="$DD_PREP_PROJECT/dd_prep/slurm"
 
 # Read work_dir from config
 WORK_DIR=$(python3 -c "
@@ -85,4 +85,4 @@ echo "Submitted organize+fp: $JOB4  [after all of $JOB3]"
 echo ""
 echo "All jobs submitted. Monitor with:"
 echo "  squeue -u \$USER"
-echo "  bash slurm/status.sh"
+echo "  bash dd_prep/slurm/status.sh"

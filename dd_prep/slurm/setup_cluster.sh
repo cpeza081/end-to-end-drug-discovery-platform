@@ -3,7 +3,7 @@
 # setup_cluster.sh — Interactive one-time setup wizard for dd_prep
 #
 # Usage:
-#   bash slurm/setup_cluster.sh
+#   bash dd_prep/slurm/setup_cluster.sh
 #
 # Press Ctrl+C at any time to cancel cleanly.
 # =============================================================================
@@ -50,7 +50,7 @@ spinner() {
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 echo ""
 echo -e "${BOLD}============================================================${RESET}"
@@ -97,17 +97,79 @@ fi
 success "Using account: $SLURM_ACCOUNT"
 
 # ── Step 2: Input SMILES library ──────────────────────────────────────────────
-ask "Full path to your input SMILES library (.smi file):"
-read -r INPUT_FILE
+# Accepts a single path, several space-separated paths, or a glob. A library
+# pre-split across files does not need concatenating: the filter step streams
+# them all into one filtered library.
+#
+# INPUT_YAML ends up holding the value written into the config, already in
+# YAML form (either a quoted scalar or a flow sequence).
+ask "Path to your input SMILES library:"
+echo "    One file:      /project/lib/library.smi"
+echo "    Several files: /project/lib/part1.smi /project/lib/part2.smi"
+echo "    Or a glob:     /project/lib/part*.smi"
+read -r INPUT_RAW
 
-if [ -f "$INPUT_FILE" ]; then
-    FILE_SIZE=$(du -sh "$INPUT_FILE" 2>/dev/null | cut -f1)
-    success "Found library $INPUT_FILE ($FILE_SIZE)."
-else
-    warn "File not found: $INPUT_FILE"
-    warn "You can update input_file in the config later."
-    INPUT_FILE="/path/to/your/library.smi"
-fi
+# Expand the answer into an array. Unquoted so both space separation and
+# glob expansion happen. a glob that matches nothing stays literal, which
+# the -f test below then rejects.
+resolve_inputs() {
+    local raw="$1"
+    RESOLVED=()
+    local entry
+    # shellcheck disable=SC2086
+    for entry in $raw; do
+        if [ -f "$entry" ]; then
+            RESOLVED+=("$entry")
+        fi
+    done
+}
+
+INPUT_YAML=""
+while true; do
+    resolve_inputs "$INPUT_RAW"
+    N_INPUTS=${#RESOLVED[@]}
+
+    if [ "$N_INPUTS" -eq 0 ]; then
+        warn "No files matched: $INPUT_RAW"
+        ask "Try again, or press Enter to skip and edit the config by hand:"
+        read -r INPUT_RAW
+        if [ -z "$INPUT_RAW" ]; then
+            warn "Skipping. Set input_file in the config before running."
+            INPUT_YAML='"/path/to/your/library.smi"'
+            break
+        fi
+        continue
+    fi
+
+    TOTAL_SIZE=$(du -shc "${RESOLVED[@]}" 2>/dev/null | tail -1 | cut -f1)
+    if [ "$N_INPUTS" -eq 1 ]; then
+        success "Found 1 file (${TOTAL_SIZE}): ${RESOLVED[0]}"
+        # Always quoted: an unquoted value containing a leading '*' is read
+        # by YAML as an alias and makes the config unparseable.
+        INPUT_YAML="\"${RESOLVED[0]}\""
+    else
+        success "Found $N_INPUTS files (${TOTAL_SIZE} total):"
+        for entry in "${RESOLVED[@]}"; do
+            echo "    $entry"
+        done
+        echo ""
+        echo "  These will be merged into one filtered library by the filter step."
+        ask "Use these $N_INPUTS files? (Y/n):"
+        read -r CONFIRM
+        if [[ "$CONFIRM" =~ ^[Nn]$ ]]; then
+            ask "Enter the path, paths, or glob again:"
+            read -r INPUT_RAW
+            continue
+        fi
+        # YAML flow sequence, every element quoted.
+        INPUT_YAML="["
+        for entry in "${RESOLVED[@]}"; do
+            INPUT_YAML="$INPUT_YAML\"$entry\", "
+        done
+        INPUT_YAML="${INPUT_YAML%, }]"
+    fi
+    break
+done
 
 # ── Step 3: Output directory ──────────────────────────────────────────────────
 DEFAULT_WORK_DIR="$SCRATCH/dd_prep_output"
@@ -124,11 +186,80 @@ VENV_DIR="${VENV_INPUT:-$DEFAULT_VENV}"
 
 echo ""
 info "Loading modules..."
+
+# ── Make `module` available ───────────────────────────────────────────────────
+# `module` is a shell function, and a non-interactive shell does not always
+# inherit it. Source Lmod's init explicitly.
+if ! command -v module >/dev/null 2>&1; then
+    for init in /etc/profile.d/modules.sh \
+                /etc/profile.d/z00_lmod.sh \
+                /usr/share/lmod/lmod/init/bash \
+                "${LMOD_PKG:-/opt/lmod}/init/bash"; do
+        # shellcheck disable=SC1090
+        [ -r "$init" ] && source "$init" && break
+    done
+fi
+if ! command -v module >/dev/null 2>&1; then
+    error "The 'module' command is not available and could not be initialised."
+    error "This script expects an Lmod/Environment-Modules cluster."
+    exit 1
+fi
+
+# ── Leave any active virtualenv before touching modules ───────────────────────
+if [ -n "${VIRTUAL_ENV:-}" ]; then
+    warn "A virtualenv is active ($VIRTUAL_ENV); leaving it before loading modules."
+    PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$VIRTUAL_ENV/bin" | paste -sd: -)
+    export PATH
+    unset VIRTUAL_ENV
+    unset PYTHONHOME
+fi
+
+# ── Load, checking each one ───────────────────────────────────────────────────
+# `module load` of a missing module is not always fatal on its own, so each
+# load is checked.
+MODULE_ERR=/tmp/dd_prep_module_err.$$
+require_module() {
+    if ! module load "$@" > "$MODULE_ERR" 2>&1; then
+        error "Failed to load module(s): $*"
+        sed 's/^/    /' "$MODULE_ERR"
+        echo ""
+        error "Fix the module name for this cluster, then re-run setup."
+        rm -f "$MODULE_ERR"
+        exit 1
+    fi
+    # Lmod often reports problems on stderr while still exiting 0.
+    if grep -qiE "error|cannot be loaded|not found|unable to locate" "$MODULE_ERR"; then
+        error "Problem loading module(s): $*"
+        sed 's/^/    /' "$MODULE_ERR"
+        rm -f "$MODULE_ERR"
+        exit 1
+    fi
+}
+
 module purge
-module load StdEnv/2023
-module load python/3.11
-module load gcc rdkit
+require_module StdEnv/2023
+require_module python/3.11
+require_module scipy-stack
+require_module gcc rdkit
+rm -f "$MODULE_ERR"
 success "Modules loaded."
+
+# ── Confirm the modules actually provide what they claim ──────────────────────
+for pkg in rdkit pandas; do
+    if ! python -c "import $pkg" 2>/tmp/dd_prep_imp_err.$$; then
+        error "'$pkg' is not importable after loading modules."
+        sed 's/^/    /' /tmp/dd_prep_imp_err.$$
+        rm -f /tmp/dd_prep_imp_err.$$
+        echo ""
+        case "$pkg" in
+            rdkit)  error "Check the rdkit module name: try 'module spider rdkit'." ;;
+            pandas) error "pandas comes from scipy-stack: try 'module spider scipy-stack'." ;;
+        esac
+        exit 1
+    fi
+done
+rm -f /tmp/dd_prep_imp_err.$$
+success "Module-provided packages verified (rdkit, pandas)."
 
 if [ -d "$VENV_DIR" ]; then
     warn "Virtual environment already exists at $VENV_DIR"
@@ -150,31 +281,64 @@ fi
 
 source "$VENV_DIR/bin/activate"
 
-# pip install with live output (no --quiet) so progress is visible
-info "Upgrading pip..."
-pip install --upgrade pip 2>&1 | while IFS= read -r line; do
-    printf "\r  ${BLUE}→${RESET}  %-70s" "$line"
-done
-printf "\r%-80s\r" " "
-success "pip upgraded."
+# pip install with live output (no --quiet) so progress is visible.
+pip_run() {
+    local label="$1"; shift
+    info "$label"
+    pip "$@" 2>&1 | tee "$VENV_DIR/.last_pip.log" | while IFS= read -r line; do
+        printf "\r  ${BLUE}→${RESET}  %-70s" "$line"
+    done
+    local status=${PIPESTATUS[0]}
+    printf "\r%-80s\r" " "
+    if [ "$status" -ne 0 ]; then
+        error "$label failed (pip exit $status)."
+        echo ""
+        echo "  Last 15 lines of pip output:"
+        tail -15 "$VENV_DIR/.last_pip.log" | sed 's/^/    /'
+        echo ""
+        error "Setup aborted. Nothing downstream will work until this is fixed."
+        exit 1
+    fi
+}
 
-info "Installing dependencies (pyyaml, pandas, tqdm)..."
-pip install pyyaml pandas tqdm 2>&1 | while IFS= read -r line; do
-    printf "\r  ${BLUE}→${RESET}  %-70s" "$line"
-done
-printf "\r%-80s\r" " "
-success "Dependencies installed."
+pip_run "Upgrading pip..."        install --upgrade pip
+pip_run "Installing dependencies (pyyaml, tqdm)..." install pyyaml tqdm
+pip_run "Installing dd_prep..."   install "$PROJECT_DIR" --force-reinstall --no-deps
 
-info "Installing dd_prep..."
-pip install "$PROJECT_DIR" --force-reinstall 2>&1 | while IFS= read -r line; do
-    printf "\r  ${BLUE}→${RESET}  %-70s" "$line"
-done
-printf "\r%-80s\r" " "
+# ── Verify ────────────────────────────────────────────────────────────────────
+# We have two checks.
+#
+#   1. Imports, run from a directory that is not the repo. Python puts the
+#      current directory on sys.path, so "import dd_prep" from the repo root
+#      succeeds whether or not pip installed anything.
+#   2. The dd-prep console script. The Slurm jobs invoke `dd-prep`, not
+#      `import dd_prep`, so a missing entry point is what actually breaks a
+#      run and it is invisible to an import check.
+VERIFY_FAILED=false
 
-# Verify
-python -c "import rdkit, dd_prep, pandas, yaml" 2>/dev/null \
-    && success "All imports verified (rdkit, dd_prep, pandas, yaml)." \
-    || { error "Import verification failed. Check output above."; exit 1; }
+DD_PREP_IMPORTS="rdkit, pandas, yaml, tqdm, dd_prep"
+if (cd /tmp && python -c "import $DD_PREP_IMPORTS") 2>/dev/null; then
+    success "Imports verified ($DD_PREP_IMPORTS)."
+else
+    error "Import verification failed."
+    (cd /tmp && python -c "import $DD_PREP_IMPORTS") 2>&1 | tail -5 | sed 's/^/    /'
+    VERIFY_FAILED=true
+fi
+
+if command -v dd-prep >/dev/null 2>&1; then
+    success "Console script found: $(command -v dd-prep)"
+else
+    error "The 'dd-prep' command is not on PATH after installation."
+    echo "    The SLURM scripts call 'dd-prep' directly, so jobs would fail"
+    echo "    at startup with 'command not found' (exit code 127)."
+    echo "    Workaround: use 'python -m dd_prep.cli' instead."
+    VERIFY_FAILED=true
+fi
+
+if [ "$VERIFY_FAILED" = true ]; then
+    error "Setup incomplete. Resolve the above before submitting jobs."
+    exit 1
+fi
 
 # ── Step 5: OpenEye ───────────────────────────────────────────────────────────
 echo ""
@@ -243,7 +407,15 @@ fi
 
 # ── Step 6: Update SLURM scripts ─────────────────────────────────────────────
 info "Updating SLURM scripts..."
+# Skip this script. Bash reads a script incrementally by byte offset, so
+# rewriting it while it is still executing can shift those offsets and make
+# bash resume mid-token, producing a syntax error on a line that is
+# perfectly valid, somewhere after this loop. setup_cluster.sh has no
+# #SBATCH --account line to update anyway.
+SELF_NAME="$(basename "${BASH_SOURCE[0]}")"
+
 for f in "$SCRIPT_DIR"/*.sh; do
+    [ "$(basename "$f")" = "$SELF_NAME" ] && continue
     sed -i 's/\r//' "$f"
     sed -i "s|#SBATCH --account=.*|#SBATCH --account=$SLURM_ACCOUNT|g" "$f"
     [ -n "$OE_LIC" ] && sed -i "s|export OE_LICENSE=.*|export OE_LICENSE=\"$OE_LIC\"|g" "$f"
@@ -256,8 +428,30 @@ success "All SLURM scripts updated."
 # ── Step 7: Write .dd_prep_env ────────────────────────────────────────────────
 cat > "$PROJECT_DIR/.dd_prep_env" << ENVEOF
 # Auto-generated by setup_cluster.sh on $(date)
+#
+# Usage:  source .dd_prep_env
+#
+# Loads the modules and activates the virtualenv in that order.
+
+# Make 'module' available in non-interactive shells.
+if ! command -v module >/dev/null 2>&1; then
+    for init in /etc/profile.d/modules.sh /etc/profile.d/z00_lmod.sh \\
+                /usr/share/lmod/lmod/init/bash; do
+        [ -r "\$init" ] && source "\$init" && break
+    done
+fi
+
+module purge
+module load StdEnv/2023
+module load python/3.11
+module load scipy-stack
+module load gcc rdkit
+
 export DD_PREP_VENV="$VENV_DIR"
 export DD_PREP_PROJECT="$PROJECT_DIR"
+export DD_PREP_CONFIG="$PROJECT_DIR/my_run.yaml"
+
+source "\$DD_PREP_VENV/bin/activate"
 ENVEOF
 success "Environment saved to .dd_prep_env"
 
@@ -276,8 +470,8 @@ TAUTOMER_ENABLED=$( [ "$OE_WORKS" = true ] && echo "true" || echo "false" )
 cat > "$CONFIG_FILE" << YAML
 # dd_prep configuration — generated $(date)
 
-input_file: $INPUT_FILE
-work_dir:   $WORK_DIR
+input_file: $INPUT_YAML
+work_dir:   "$WORK_DIR"
 
 n_parallel: 4
 resume: true
@@ -301,8 +495,19 @@ filter:
   total_rings_min: 3
   total_rings_max: 4
   formal_charge: 0
+
+  # Max tetrahedral stereocentres per molecule, counting both declared
+  # (@ / @@) and unspecified centres. null = no limit.
+  # Flipper enumerates every unspecified centre, so a molecule with n
+  # undeclared centres becomes 2^n isomers.
+  chiral_centers_max: null
+
+  # Every threshold above accepts null to switch it off, and the descriptor
+  # is then not computed. For a single-property pass (e.g. stereocentres
+  # only) set all the others to null.
+
   # RDKit worker processes — the filter throughput lever.
-  # Match --cpus-per-task in slurm/01_filter_split.sh.
+  # Match --cpus-per-task in dd_prep/slurm/01_filter_split.sh.
   n_workers: 32
 
 split:
@@ -316,7 +521,9 @@ flipper:
 tautomer:
   enabled: $TAUTOMER_ENABLED
   max_to_return: 1
+  # KEEP FALSE.
   ch3: false
+  warts: false
 
 organize:
   enabled: true
@@ -355,6 +562,6 @@ echo "  Venv      : $VENV_DIR"
 echo "  Outputs   : $WORK_DIR"
 [ -n "$OE_LIC" ] && echo "  OE Lic    : $OE_LIC"
 echo ""
-echo -e "  Run the pipeline:     ${BOLD}bash slurm/submit_pipeline.sh${RESET}"
-echo -e "  Check progress:       ${BOLD}bash slurm/status.sh${RESET}"
+echo -e "  Run the pipeline:     ${BOLD}bash dd_prep/slurm/submit_pipeline.sh${RESET}"
+echo -e "  Check progress:       ${BOLD}bash dd_prep/slurm/status.sh${RESET}"
 echo ""
