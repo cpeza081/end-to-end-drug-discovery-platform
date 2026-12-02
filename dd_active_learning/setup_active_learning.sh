@@ -653,7 +653,7 @@ scheduler:
     phase1_sampling: "00:30:00"
     phase2_ligand_prep: "08:00:00"
     phase3a_split: "01:00:00"
-    phase3_docking: "12:00:00"    # PER ARRAY TASK (one shard), not the whole phase
+    phase3_docking: "24:00:00"    # PER ARRAY TASK (one shard), not the whole phase
     phase3c_merge: "01:00:00"
     phase4a_labels: "01:00:00"
     phase4_training: "12:00:00"
@@ -668,7 +668,7 @@ scheduler:
     phase1_sampling:  {nodes: 1, cpus: 60, mem: "48G", gpus: 0}
     phase2_ligand_prep: {nodes: 3, cpus: 60, mem: "32G", gpus: 0}
     phase3a_split:    {nodes: 1, cpus: 4,  mem: "16G", gpus: 0}
-    phase3_docking:   {nodes: 1, cpus: 6,  mem: "48G", gpus: 1}
+    phase3_docking:   {nodes: 1, cpus: 12,  mem: "48G", gpus: 1}
     phase3c_merge:    {nodes: 1, cpus: 4,  mem: "16G", gpus: 0}
     phase4a_labels:   {nodes: 1, cpus: 8,  mem: "16G", gpus: 0}
     phase4_training:  {nodes: 1, cpus: 6,  mem: "32G", gpus: 1}
